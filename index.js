@@ -1,74 +1,76 @@
 const express = require('express');
 const app = express();
-
 app.use(express.json());
 
-// Rota de saúde para você testar no navegador se o servidor está vivo
-app.get('/', (req, res) => {
-  res.send('Servidor Alexa + Gemini online!');
-});
+const SKILL_ID = 'amzn1.ask.skill.b1b34f1d-5964-4aa6-a3e9-23e8e4c6a478';
+const API_KEY = process.env.GEMINI_API_KEY;
+const MODEL = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
 
-// Rota que a Alexa vai chamar
-app.post('/', async (req, res) => {
-  const reqType = req.body.request?.type;
-  let respostaTexto = 'Desculpe, não entendi.';
+function responder(texto, encerrar = false, historico = []) {
+  return {
+    version: '1.0',
+    sessionAttributes: { historico },
+    response: {
+      outputSpeech: { type: 'PlainText', text: texto },
+      reprompt: encerrar ? undefined : { outputSpeech: { type: 'PlainText', text: 'Pode perguntar.' } },
+      shouldEndSession: encerrar
+    }
+  };
+}
 
-  try {
-    if (reqType === 'LaunchRequest') {
-      respostaTexto = 'Olá! O que você quer perguntar para o Gemini?';
-    } else if (reqType === 'IntentRequest') {
-      const intentName = req.body.request.intent?.name;
+async function perguntarGemini(contents) {
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent`;
+  const r = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-goog-api-key': API_KEY },
+    body: JSON.stringify({
+      systemInstruction: { parts: [{ text: 'Responda em português do Brasil, em no máximo 4 frases curtas, sem markdown, listas ou emojis. A resposta será falada em voz alta.' }] },
+      contents
+    }),
+    signal: AbortSignal.timeout(6000) // a Alexa desiste em cerca de 8 s
+  });
+  if (!r.ok) throw new Error(`Gemini ${r.status}: ${await r.text()}`);
+  const dados = await r.json();
+  const partes = dados.candidates?.[0]?.content?.parts || [];
+  const texto = partes.map(p => p.text || '').join('').replace(/[*#_`]/g, '').trim();
+  if (!texto) throw new Error('Gemini devolveu resposta vazia');
+  return texto;
+}
 
-      if (intentName === 'PerguntaIAIntent') {
-        const pergunta = req.body.request.intent.slots?.pergunta?.value;
+app.get('/', (req, res) => res.send('Servidor no ar'));
 
-        if (pergunta) {
-          const apiKey = process.env.GEMINI_API_KEY;
-          const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`;
+app.post(['/', '/alexa'], async (req, res) => {
+  const body = req.body || {};
+  const skillId = body.context?.System?.application?.applicationId;
+  if (skillId !== SKILL_ID) return res.status(403).send('Skill não autorizada');
 
-          const response = await fetch(url, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              contents: [{
-                parts: [{
-                  text: `Responda de forma curta, direta e natural para ser falada em voz alta pela Alexa (sem asteriscos ou markdown): ${pergunta}`
-                }]
-              }]
-            })
-          });
+  const { type, intent, reason } = body.request;
+  const historico = body.session?.attributes?.historico || [];
+  console.log('Requisição:', type, intent?.name || reason || '');
 
-          const data = await response.json();
-          respostaTexto = data.candidates?.[0]?.content?.parts?.[0]?.text || 'Não consegui obter uma resposta agora.';
-        } else {
-          respostaTexto = 'Não ouvi a sua pergunta. Pode repetir?';
-        }
-      } else if (intentName === 'AMAZON.StopIntent' || intentName === 'AMAZON.CancelIntent') {
-        return res.json({
-          version: '1.0',
-          response: {
-            outputSpeech: { type: 'PlainText', text: 'Até logo!' },
-            shouldEndSession: true
-          }
-        });
+  if (type === 'LaunchRequest') return res.json(responder('Inteligência máxima ativada. O que quer saber?'));
+  if (type === 'SessionEndedRequest') return res.json({ version: '1.0', response: {} });
+
+  switch (intent?.name) {
+    case 'AMAZON.StopIntent':
+    case 'AMAZON.CancelIntent':
+    case 'AMAZON.NavigateHomeIntent':
+      return res.json(responder('Até mais.', true));
+    case 'PerguntaIntent': {
+      const pergunta = intent.slots?.pergunta?.value;
+      if (!pergunta) break;
+      const contents = [...historico, { role: 'user', parts: [{ text: pergunta }] }];
+      try {
+        const resposta = await perguntarGemini(contents);
+        const novo = [...contents, { role: 'model', parts: [{ text: resposta }] }].slice(-6);
+        return res.json(responder(resposta, false, novo));
+      } catch (erro) {
+        console.error(erro.message);
+        return res.json(responder('Não consegui falar com o Gemini agora. Tente de novo.', false, historico));
       }
     }
-  } catch (err) {
-    console.error('Erro:', err);
-    respostaTexto = 'Ocorreu um erro ao consultar o Gemini.';
   }
-
-  res.json({
-    version: '1.0',
-    response: {
-      outputSpeech: {
-        type: 'PlainText',
-        text: respostaTexto
-      },
-      shouldEndSession: false
-    }
-  });
+  return res.json(responder('Comece com explique, crie, ou me fale sobre.', false, historico));
 });
 
-const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => console.log(`Rodando na porta ${PORT}`));
+app.listen(process.env.PORT || 3000, () => console.log('Servidor iniciado'));
